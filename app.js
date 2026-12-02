@@ -1,8 +1,12 @@
 import * as THREE from 'three';
 import { OrbitControls } from './vendor/OrbitControls.js';
 
-const [geo, hourly, stat] = await Promise.all(
-  ['data/geometry.json', 'data/hourly.json', 'data/static.json'].map(u => fetch(u).then(r => r.json())));
+const [geo, hourly, stat, engineModels] = await Promise.all([
+  fetch('data/geometry.json').then(r => r.json()),
+  fetch('data/hourly.json').then(r => r.json()),
+  fetch('data/static.json').then(r => r.json()),
+  fetch('data/engine_models.json').then(r => r.ok ? r.json() : null).catch(() => null),
+]);
 
 const CUR = stat.project.currency || 'R$';
 const st = () => stat.project.season_text[LANG];                           // {sum, win}: months of the summer / winter in this hemisphere
@@ -91,6 +95,83 @@ for (const el of geo.elements) {
   const entry = { mesh, el, base: col.slice(), kind: isRoof ? 'roof' : isCeil ? 'ceiling' : el.c };
   if (isRoof || isCeil) hideable.push(entry);
   meshes.push(entry); house.add(mesh);
+}
+
+// ---------------------------------------------------------------- engine models (EnergyPlus, Radiance, CFD) -------
+const engineGroups = {};
+const epHideable = [], radHideable = [];
+function makeSensorTex() {
+  const cv = document.createElement('canvas'); cv.width = cv.height = 64;
+  const ctx = cv.getContext('2d');
+  ctx.beginPath(); ctx.arc(32, 32, 24, 0, Math.PI * 2);
+  ctx.fillStyle = '#ffd23f'; ctx.fill();
+  ctx.lineWidth = 5; ctx.strokeStyle = '#1a2230'; ctx.stroke();
+  return new THREE.CanvasTexture(cv);
+}
+function addEngineMesh(grp, m, addEdges, edgeAngle = 18) {
+  const v = m.v, f = m.f, n = f.length / 3;
+  const pos = new Float32Array(n * 9);
+  for (let i = 0; i < n; i++) for (let k = 0; k < 3; k++) {
+    const vi = f[i * 3 + k] * 3, o = i * 9 + k * 3;
+    pos[o] = v[vi]; pos[o + 1] = v[vi + 2]; pos[o + 2] = -v[vi + 1];
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  g.computeVertexNormals();
+  const baseOp = m.op ?? 1;
+  const isTrans = baseOp < 0.99;
+  const mat = new THREE.MeshStandardMaterial({
+    color: srgb(m.col[0], m.col[1], m.col[2]), roughness: 0.78, metalness: 0.0, side: THREE.DoubleSide,
+    transparent: isTrans, opacity: baseOp, depthWrite: !isTrans,
+    polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1,
+  });
+  const mesh = new THREE.Mesh(g, mat);
+  mesh.castShadow = !isTrans && !m.rf; mesh.receiveShadow = true;
+  let edges = null;
+  if (addEdges) {
+    edges = new THREE.LineSegments(
+      new THREE.EdgesGeometry(g, edgeAngle),
+      new THREE.LineBasicMaterial({ color: 0x16202e, transparent: true, opacity: isTrans ? 0.45 : 0.62 }),
+    );
+    mesh.add(edges);
+  }
+  grp.add(mesh);
+  return { mesh, edges, baseOp, cat: m.cat, rf: !!m.rf };
+}
+if (engineModels) {
+  if (engineModels.ep?.meshes?.length) {
+    const gEp = new THREE.Group(); gEp.visible = false;
+    for (const m of engineModels.ep.meshes) {
+      const e = addEngineMesh(gEp, m, true, 16);
+      if (e.rf) epHideable.push(e);
+    }
+    scene.add(gEp); engineGroups.ep = gEp;
+  }
+  if (engineModels.rad?.meshes?.length) {
+    const gRad = new THREE.Group(); gRad.visible = false;
+    for (const m of engineModels.rad.meshes) {
+      const e = addEngineMesh(gRad, m, m.cat === 'rad_window' || m.cat === 'rad_wall', 25);
+      if (e.rf) radHideable.push(e);
+    }
+    const pts = engineModels.rad.sensors || [];
+    if (pts.length >= 3) {
+      const sp = new Float32Array(pts.length);
+      for (let i = 0; i < pts.length; i += 3) { sp[i] = pts[i]; sp[i + 1] = pts[i + 2]; sp[i + 2] = -pts[i + 1]; }
+      const sg = new THREE.BufferGeometry();
+      sg.setAttribute('position', new THREE.BufferAttribute(sp, 3));
+      const pmesh = new THREE.Points(sg, new THREE.PointsMaterial({
+        map: makeSensorTex(), size: 0.24, sizeAttenuation: true, transparent: true, alphaTest: 0.15,
+      }));
+      pmesh.renderOrder = 12;
+      gRad.add(pmesh);
+    }
+    scene.add(gRad); engineGroups.rad = gRad;
+  }
+  if (engineModels.cfd?.meshes?.length) {
+    const gCfd = new THREE.Group(); gCfd.visible = false;
+    for (const m of engineModels.cfd.meshes) addEngineMesh(gCfd, m, true, 22);
+    scene.add(gCfd); engineGroups.cfd = gCfd;
+  }
 }
 
 // ---------------------------------------------------------------- helpers -----------------------------------------
@@ -192,7 +273,7 @@ for (const zn of zoneNames) {
 }
 
 // ---------------------------------------------------------------- state / ui --------------------------------------
-const S = { doy: 172, hour: 10.5, overlay: 'sun', season: 'annual_kWh_m2', playing: null };
+const S = { doy: 172, hour: 10.5, overlay: 'sun', season: 'annual_kWh_m2', playing: null, model: 'ifc' };
 const $ = id => document.getElementById(id);
 const roomOf = zn => stat.zone_to_room[zn];
 const comfortRow = room => stat.comfort.find(r => r.room === room);
@@ -231,6 +312,86 @@ function setGhost() {
     const g = ghost && !solidRoof, m = e.mesh.material;
     m.transparent = g; m.opacity = g ? 0.0 : 1.0; m.depthWrite = !g;
   }
+  for (const e of epHideable) {
+    const m = e.mesh.material;
+    m.transparent = ghost || e.baseOp < 0.99;
+    m.opacity = ghost ? 0.08 : e.baseOp;
+    m.depthWrite = !m.transparent;
+    if (e.edges) e.edges.material.opacity = ghost ? 0.14 : (e.baseOp < 0.99 ? 0.45 : 0.62);
+  }
+  for (const e of radHideable) {
+    e.mesh.visible = !ghost;
+  }
+
+}
+
+function updateModelKey() {
+  const box = $('modelKey');
+  if (!box) return;
+  if (!engineModels || S.model === 'ifc') { box.classList.add('hide'); box.innerHTML = ''; return; }
+  const sw = (col, lab, dot = false) => `<span class="mitem"><span class="sw${dot ? ' dot' : ''}" style="background:${col}"></span>${lab}</span>`;
+  let items = [], info = '', note = '';
+  if (S.model === 'ep' && engineModels.ep) {
+    const st = engineModels.ep.stats;
+    items = [
+      ['#d97a4a', X('Exterior wall', 'Parede externa')],
+      ['#6685a8', X('Shared wall', 'Parede interna')],
+      ['#29ccb8', X('Air boundary', 'Fronteira de ar')],
+      ['#47c7fa', X('Window', 'Janela')],
+      ['#a36133', X('Door', 'Porta')],
+      ['#ba4a3b', X('Attic / roof', 'Ático / cobertura')],
+      ['#c7ba42', X('Eave shade', 'Beiral (sombra)')],
+    ];
+    if (st.surr_tris > 0) items.push(['#858f9e', X('Surroundings', 'Entorno')]);
+    info = X(
+      `${st.zones} room zones + ${st.attic_zones} flat ${nf(st.attic_height_m, 1)} m attics · ${st.ext_walls} ext. walls, ${st.int_walls} shared, ${st.air_boundaries} air boundaries · ${st.windows} windows, ${st.doors} doors · ${st.eave_tris} eave tris`,
+      `${st.zones} zonas de ambiente + ${st.attic_zones} áticos planos de ${nf(st.attic_height_m, 1)} m · ${st.ext_walls} paredes ext., ${st.int_walls} internas, ${st.air_boundaries} fronteiras de ar · ${st.windows} janelas, ${st.doors} portas · ${st.eave_tris} triângulos de beiral`,
+    );
+    if (st.dropped_windows > 0) {
+      const rms = [...new Set((st.dropped_window_rooms || []).map(rn))].join(', ');
+      note = X(
+        `${st.dropped_windows} IFC window(s) (${rms}) did not land on an exterior zone edge and were omitted in EnergyPlus (kept in Radiance).`,
+        `${st.dropped_windows} janela(s) do IFC (${rms}) não caíram em aresta externa e ficaram fora do EnergyPlus (mantidas no Radiance).`,
+      );
+    }
+  } else if (S.model === 'rad' && engineModels.rad) {
+    const st = engineModels.rad.stats;
+    items = [
+      ['#404042', X('Floor (ρ=0.20)', 'Piso (ρ=0,20)')],
+      ['#8a8c91', X('Wall / roof (ρ=0.50)', 'Parede / telhado (ρ=0,50)')],
+      ['#c2c4c7', X('Ceiling (ρ=0.70)', 'Forro (ρ=0,70)')],
+      ['#3dd9f0', X(`Glass (τ=${nf(st.tau, 2)})`, `Vidro (τ=${nf(st.tau, 2)})`)],
+      ['#ffd23f', X(`Sensors (z=${nf(st.sensor_z_m, 2)} m)`, `Sensores (z=${nf(st.sensor_z_m, 2)} m)`), true],
+    ];
+    info = X(
+      `${nf(st.opaque_tris)} opaque triangles · ${st.windows} glass quads · ${nf(st.sensors)} workplane sensors`,
+      `${nf(st.opaque_tris)} triângulos opacos · ${st.windows} planos de vidro · ${nf(st.sensors)} sensores no plano de trabalho`,
+    );
+  } else if (S.model === 'cfd' && engineModels.cfd) {
+    const st = engineModels.cfd.stats;
+    items = [['#5c94c2', X('Closed envelope', 'Invólucro fechado')]];
+    if (st.surr_tris > 0) items.push(['#878f99', X('Surroundings', 'Entorno')]);
+    info = X(
+      `${nf(st.envelope_tris)} envelope triangles${st.surr_tris ? ` + ${nf(st.surr_tris)} surroundings` : ''}`,
+      `${nf(st.envelope_tris)} triângulos do invólucro${st.surr_tris ? ` + ${nf(st.surr_tris)} do entorno` : ''}`,
+    );
+  }
+  box.innerHTML = `<div class="mrow">${items.map(it => sw(it[0], it[1], !!it[2])).join('')}</div>`
+    + `<div class="mstat">${info}</div>`
+    + (note ? `<div class="warn" style="margin-top:4px">${note}</div>` : '');
+  box.classList.remove('hide');
+}
+
+function setModel(m) {
+  const next = (m === 'ifc' || engineGroups[m]) ? m : 'ifc';
+  S.model = next;
+  house.visible = next === 'ifc';
+  for (const [k, grp] of Object.entries(engineGroups)) grp.visible = k === next;
+  const r = document.querySelector(`input[name=mdl][value="${next}"]`);
+  if (r) r.checked = true;
+  document.querySelectorAll('[data-set-model]').forEach(b => b.classList.toggle('on', b.dataset.setModel === next));
+  updateModelKey();
+  refresh();
 }
 
 function updateSun() {
@@ -253,7 +414,7 @@ function updateOverlay(h, band) {
   const mode = S.overlay, show = mode !== 'none' && mode !== 'wall', labels = $('labels').checked;
   let legendTitle = '', scale = '', gradient = '';
   for (const zn of zoneNames) {
-    const z = zoneMeshes[zn]; z.mesh.visible = show; z.sprite.visible = labels && (show || mode === 'wall' || mode === 'none');
+    const z = zoneMeshes[zn]; z.mesh.visible = show && S.model === 'ifc'; z.sprite.visible = labels && (show || mode === 'wall' || mode === 'none');
     const zl = rn(zn); let text = zl, c = null;
     const room = roomOf(zn), isIndoorRoom = hourly.rooms[room] !== undefined;
     if (mode === 'sun') { const v = hourly.zones[zn].sun[h]; c = ramp(SUNRAMP, v / 100); text = X(`${zl}\n${v}% in sun`, `${zl}\n${v}% em sol`); }
@@ -956,15 +1117,37 @@ function engineDetails(M) {
       + `<div class="small mut"><b>${X('References', 'Referências')}:</b><br>${d.refs.map(([a, u]) => `• ${a} — <a href="${u}" target="_blank" style="color:var(--acc)">${u.replace(/^https?:\/\//, '').slice(0, 48)}</a>`).join('<br>')}</div></div>`;
   return h;
 }
+function engineModelsMethHtml() {
+  if (!engineModels) return '';
+  const ep = engineModels.ep?.stats, rad = engineModels.rad?.stats, cfd = engineModels.cfd?.stats;
+  const btn = (id, lab) => `<button type="button" data-set-model="${id}" class="${S.model === id ? 'on' : ''}">${lab}</button>`;
+  let h = `<h3>${X('Models sent to the simulation engines', 'Modelos enviados aos motores de simulação')}</h3>`;
+  h += `<div class="small">${X('Switch the 3D scene to inspect the exact geometry sent to each engine:', 'Alterne a cena 3D para inspecionar a geometria exata enviada a cada motor:')}</div>`;
+  h += `<div class="row small" style="margin:6px 0">${btn('ifc', X('Architectural (IFC)', 'Arquitetônico (IFC)'))}${ep ? btn('ep', 'EnergyPlus') : ''}${rad ? btn('rad', 'Radiance') : ''}${cfd ? btn('cfd', 'OpenFOAM CFD') : ''}</div>`;
+  h += `<table><tr><th>${X('Engine', 'Motor')}</th><th>${X('Geometry', 'Geometria')}</th><th>${X('Elements', 'Elementos')}</th></tr>`;
+  if (ep) h += `<tr><td><b>EnergyPlus</b></td><td style="text-align:left">${X(`2.5D room prisms + flat ${nf(ep.attic_height_m, 1)} m attic zones, shared/air walls, projected openings, eave shading triangles`, `Prismas 2,5D por ambiente + áticos planos de ${nf(ep.attic_height_m, 1)} m, paredes internas/fronteiras de ar, aberturas projetadas, triângulos de beiral`)}</td><td style="text-align:left">${X(`${ep.zones} room + ${ep.attic_zones} attic zones · ${ep.windows} windows · ${ep.doors} doors · ${ep.eave_tris} eave tris`, `${ep.zones} zonas + ${ep.attic_zones} áticos · ${ep.windows} janelas · ${ep.doors} portas · ${ep.eave_tris} beirais`)}</td></tr>`;
+  if (rad) h += `<tr><td><b>Radiance</b></td><td style="text-align:left">${X('Opaque mesh with 3 diffuse grey reflectances (0.20 / 0.50 / 0.70), glass quads, workplane sensors', 'Malha opaca com 3 refletâncias cinza difusas (0,20 / 0,50 / 0,70), planos de vidro, sensores no plano de trabalho')}</td><td style="text-align:left">${X(`${nf(rad.opaque_tris)} opaque tris · ${rad.windows} glass quads · ${nf(rad.sensors)} sensors (z=${nf(rad.sensor_z_m, 2)} m)`, `${nf(rad.opaque_tris)} triângulos opacos · ${rad.windows} vidros · ${nf(rad.sensors)} sensores (z=${nf(rad.sensor_z_m, 2)} m)`)}</td></tr>`;
+  if (cfd) h += `<tr><td><b>OpenFOAM CFD</b></td><td style="text-align:left">${X('Closed watertight envelope + site surroundings', 'Invólucro estanque fechado + entorno do terreno')}</td><td style="text-align:left">${X(`${nf(cfd.envelope_tris)} tris`, `${nf(cfd.envelope_tris)} triângulos`)}</td></tr>`;
+  h += '</table>';
+  if (ep && ep.dropped_windows > 0) {
+    const rms = [...new Set((ep.dropped_window_rooms || []).map(rn))].join(', ');
+    h += `<div class="warn" style="margin-top:4px">${X(`${ep.dropped_windows} IFC window(s) (${rms}) did not land on an exterior zone edge and were omitted in EnergyPlus (kept in Radiance).`, `${ep.dropped_windows} janela(s) do IFC (${rms}) não caíram em aresta externa e ficaram fora do EnergyPlus (mantidas no Radiance).`)}</div>`;
+  }
+  return h;
+}
 function buildMeth() {
   const M = (stat.methods || {})[LANG]; if (!M) { $('tab-meth').innerHTML = ''; return; }
   const L = M.labels;
-  let h = `<div class="small">${M.intro}</div><div class="warn">${M.validation}</div>${engineCards(M)}${engineDetails(M)}${cfdDetails()}<h3>${L.software}</h3><div class="small mut">${Object.entries(M.software).map(([k, v]) => `${k} ${v}`).join(' · ')}</div>`;
+  let h = `<div class="small">${M.intro}</div><div class="warn">${M.validation}</div>${engineCards(M)}${engineModelsMethHtml()}${engineDetails(M)}${cfdDetails()}<h3>${L.software}</h3><div class="small mut">${Object.entries(M.software).map(([k, v]) => `${k} ${v}`).join(' · ')}</div>`;
   h += `<h3>${L.modules}</h3>`;
   for (const m of M.modules)
     h += `<div class="scale"><div class="stitle">${m.title} <span class="badge" style="background:${m.conf_color};color:#111">${L.conf}: ${m.conf_label}</span></div><div class="small">${m.text}</div><div class="small mut">${L.why}: ${m.why}</div></div>`;
   h += `<h3>${L.refs}</h3><div class="small">` + M.references.map(([a, u]) => `• ${a} — <a href="${u}" target="_blank" style="color:var(--acc)">${u.replace(/^https?:\/\//, '').slice(0, 48)}</a>`).join('<br>') + '</div>';
   $('tab-meth').innerHTML = h;
+  $('tab-meth').querySelectorAll('[data-set-model]').forEach(b => b.onclick = () => {
+    setModel(b.dataset.setModel);
+    if (matchMedia('(max-width: 700px)').matches) $('right').querySelector('.closeSheet')?.click();
+  });
 }
 buildYear(); buildGood(); buildMat(); buildUp(); buildBio(); buildMeth();
 document.querySelectorAll('[data-tab]').forEach(b => b.onclick = () => {
@@ -977,6 +1160,11 @@ $('doy').oninput = e => { S.doy = +e.target.value; refresh(); };
 $('hour').oninput = e => { S.hour = +e.target.value; refresh(); };
 document.querySelectorAll('[data-p]').forEach(b => b.onclick = () => { const [d, h] = b.dataset.p.split(',').map(Number); S.doy = d; S.hour = h; refresh(); });
 document.querySelectorAll('input[name=ov]').forEach(r => r.onchange = () => { S.overlay = r.value; $('seasonRow').style.opacity = r.value === 'wall' ? 1 : 0.4; refresh(); });
+if (engineModels && Object.keys(engineGroups).length) {
+  $('modelSection')?.classList.remove('hide');
+  if (engineGroups.cfd) $('mdlCfdRow')?.classList.remove('hide');
+}
+document.querySelectorAll('input[name=mdl]').forEach(r => r.onchange = () => setModel(r.value));
 document.querySelectorAll('[data-s]').forEach(b => b.onclick = () => { S.season = b.dataset.s; document.querySelectorAll('[data-s]').forEach(x => x.classList.toggle('on', x === b)); refresh(); });
 $('shadows').onchange = refresh; $('labels').onchange = refresh; $('ghost').onchange = refresh;
 $('sunpath').onchange = () => { pathGroup.visible = $('sunpath').checked; };
@@ -1035,6 +1223,7 @@ $('seasonRow').style.opacity = 0.4;
   if (q.get('doy')) S.doy = +q.get('doy');
   if (q.get('hour')) S.hour = +q.get('hour');
   if (q.get('ov')) { S.overlay = q.get('ov'); const r = document.querySelector(`input[name=ov][value=${S.overlay}]`); if (r) r.checked = true; }
+  if (q.get('model')) setModel(q.get('model'));
   if (q.get('season')) { S.season = q.get('season'); document.querySelectorAll('[data-s]').forEach(x => x.classList.toggle('on', x.dataset.s === S.season)); }
   if (q.get('view') && VIEWS[q.get('view')]) goView(q.get('view'));
   if (q.get('bio')) { const bv = (stat.bio_views || []).find(v => v.slug === q.get('bio')); if (bv && bv.view) { bioPick = bv.slug; applyBioPick(); goBioView(bv); } }
@@ -1103,10 +1292,10 @@ function applyStatic() {
 function setLang(l) {
   LANG = l; SC = stat.scales[l]; localStorage.setItem('lang', l);
   for (const bv of stat.bio_views || []) { const button = bioViewControls.querySelector(`[data-bio-view="${bv.slug}"]`); if (button) button.textContent = rn(bv.room); }
-  applyStatic(); buildYear(); buildGood(); buildMat(); buildUp(); buildBio(); buildMeth(); refresh();
+  applyStatic(); buildYear(); buildGood(); buildMat(); buildUp(); buildBio(); buildMeth(); updateModelKey(); refresh();
 }
 $('langPT').onclick = () => setLang('pt'); $('langEN').onclick = () => setLang('en');
 fetch('reports/Relatorio_Casa.pdf', { method: 'HEAD' }).then(r => { if (!r.ok) $('pdfLink').style.display = 'none'; }).catch(() => { $('pdfLink').style.display = 'none'; });
 applyStatic(); refresh();
-window.__viewer = { setLang, refresh, sunLine, CENTER, SK, get LANG() { return LANG; }, get bioPick() { return bioPick; }, S, camera, controls, pathGroup, sun, hideable, zoneMeshes };      // handle for tools/test_viewer.py
+window.__viewer = { setLang, setModel, refresh, sunLine, CENTER, SK, get LANG() { return LANG; }, get bioPick() { return bioPick; }, S, camera, controls, pathGroup, sun, hideable, zoneMeshes, house, engineGroups };      // handle for tools/test_viewer.py
 renderer.setAnimationLoop(() => { controls.update(); renderer.render(scene, camera); });
