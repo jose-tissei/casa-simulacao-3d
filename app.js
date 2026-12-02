@@ -37,8 +37,17 @@ const srgb = (r, g, b) => { const c = new THREE.Color(); c.setRGB(r, g, b, THREE
 // ground, street
 const ground = new THREE.Mesh(new THREE.PlaneGeometry(400, 400), new THREE.MeshStandardMaterial({ color: srgb(0.45, 0.60, 0.36), roughness: 1 }));
 ground.rotation.x = -Math.PI / 2; ground.position.set(CENTER.x, -0.12, CENTER.z); ground.receiveShadow = true; scene.add(ground);
-const street = new THREE.Mesh(new THREE.PlaneGeometry(400, 9), new THREE.MeshStandardMaterial({ color: srgb(0.30, 0.31, 0.33), roughness: 1 }));
-street.rotation.x = -Math.PI / 2; street.position.set(4.5, -0.1, 11.5); street.receiveShadow = true; if (PROJ.has_street) scene.add(street);
+// the street runs along the side the front faces: true azimuth FRONT_AZ (project.json front_azimuth_deg; data exported before it was written: 0 = north)
+const FRONT_AZ = PROJ.has_street ? (PROJ.front_azimuth_deg ?? 0) : null;
+const azDir = az => new THREE.Vector3(-Math.sin(az * Math.PI / 180), 0, Math.cos(az * Math.PI / 180));   // horizontal unit vector toward true azimuth az (three: north +z, east -x)
+const street = new THREE.Mesh(new THREE.PlaneGeometry(400, 9).rotateX(-Math.PI / 2), new THREE.MeshStandardMaterial({ color: srgb(0.30, 0.31, 0.33), roughness: 1 }));
+if (FRONT_AZ !== null) {
+  const d = azDir(FRONT_AZ), pts = Object.values(geo.zones).flat();
+  const reach = pts.length ? Math.max(...pts.map(p => (p[0] - CENTER.x) * d.x + (-p[1] - CENTER.z) * d.z)) : PROJ.size / 2;   // floor plan's farthest point toward the front
+  const off = reach + 11.5;                                       // a 7 m front yard, then the 9 m street (its centre line 11.5 m from the front)
+  street.position.set(CENTER.x + d.x * off, -0.1, CENTER.z + d.z * off); street.rotation.y = -FRONT_AZ * Math.PI / 180;
+  street.receiveShadow = true; scene.add(street);
+}
 
 // lights
 const hemi = new THREE.HemisphereLight(0xbcd6ff, 0x6f7d5c, 0.5); scene.add(hemi);
@@ -149,11 +158,20 @@ function setSprite(sp, text, color) {
   sp.material.map.needsUpdate = true; sp.scale.set(4 * size, size, 1); sp.renderOrder = 20;
 }
 const compassSprites = [];
-const compassText = () => PROJ.has_street ? [[X('N  (street, front)', 'N  (rua, frente)'), [0, 0, 1]], [X('S  (back yard)', 'S  (quintal)'), [0, 0, -1]],
-                           [X('E  (left side)', 'L  (lado esquerdo)'), [-1, 0, 0]], [X('W  (right side)', 'O  (lado direito)'), [1, 0, 0]]]
-  : [[X('N  (north)', 'N  (norte)'), [0, 0, 1]], [X('S  (south)', 'S  (sul)'), [0, 0, -1]], [X('E  (east)', 'L  (leste)'), [-1, 0, 0]], [X('W  (west)', 'O  (oeste)'), [1, 0, 0]]];
-for (const [tx, p] of compassText()) {
-  const sp = textSprite(tx, 2.2, '#ffe9a8'); sp.position.set(CENTER.x + p[0] * 40 * SK, 0.5, CENTER.z + p[2] * 40 * SK); pathGroup.add(sp); compassSprites.push(sp);
+// [text, true azimuth]: the four cardinal points; with a front (FRONT_AZ) the street / back / left / right sides are added to the cardinal point
+// they face (within 10°), and a front or back that faces no cardinal point gets its own label (same list length in both languages)
+const compassText = () => {
+  const card = [['N', 'N', 0, 'north', 'norte'], ['S', 'S', 180, 'south', 'sul'], ['E', 'L', 90, 'east', 'leste'], ['W', 'O', 270, 'west', 'oeste']];
+  if (FRONT_AZ === null) return card.map(([en, pt, az, wen, wpt]) => [X(`${en}  (${wen})`, `${pt}  (${wpt})`), az]);
+  const near = (a, b) => Math.abs(((a - b) % 360 + 540) % 360 - 180) < 10;
+  const sides = [[0, X('street, front', 'rua, frente'), X('Front (street)', 'Frente (rua)')], [180, X('back', 'fundos'), X('Back', 'Fundos')],
+                 [90, X('left side', 'lado esquerdo')], [270, X('right side', 'lado direito')]].map(([da, t, alone]) => [(FRONT_AZ + da) % 360, t, alone]);
+  const out = card.map(([en, pt, az]) => { const s = sides.find(([sa]) => near(sa, az)); return [X(en, pt) + (s ? `  (${s[1]})` : ''), az]; });
+  for (const [sa, , alone] of sides.slice(0, 2)) if (!card.some(c => near(sa, c[2]))) out.push([alone, sa]);
+  return out;
+};
+for (const [tx, az] of compassText()) {
+  const d = azDir(az), sp = textSprite(tx, 2.2, '#ffe9a8'); sp.position.set(CENTER.x + d.x * 40 * SK, 0.5, CENTER.z + d.z * 40 * SK); pathGroup.add(sp); compassSprites.push(sp);
 }
 const sunLabel = textSprite('', 2.2, '#ffd23f'); scene.add(sunLabel);
 
@@ -329,7 +347,7 @@ const OUTDOORS = 'OUTDOORS (for reference)';
 const fname = n => LANG === 'pt' ? (stat.facade_pt[n] ?? n) : n;
 const cItem = r => LANG === 'pt' ? r.item_pt : r.item;
 // "Calculated with" line under a heading: which engine produced the numbers (details in the Method tab)
-const etag = (...keys) => { const R = ((stat.methods || {})[LANG] || {}).engine_registry; if (!R) return ''; return `<div class="small mut" style="border-left:3px solid #7aa2c8;padding:1px 6px;margin:2px 0 6px">${X('Calculated with', 'Calculado com')}: <b>${keys.map(k => R[k].name).join(' + ')}</b> · ${X('details in the Method tab', 'detalhes na aba Método')}</div>`; };
+const etag = (...keys) => { const R = ((stat.methods || {})[LANG] || {}).engine_registry; if (!R) return ''; return `<div class="small mut" style="border-left:3px solid #7aa2c8;padding:1px 6px;margin:2px 0 6px">${X('Calculated with', 'Calculado com')}: <b>${keys.filter(k => R[k]).map(k => R[k].name).join(' + ')}</b> · ${X('details in the Method tab', 'detalhes na aba Método')}</div>`; };
 const unitFix = u => String(u).replace('2', '²');
 
 // the house's own values for each scale: [{name, value, text}]
@@ -354,7 +372,7 @@ function houseList(key) {
     case 'nbr_winter': return pick(C, 'room', 'nbr_winter_delta', ['living', 'bedroom'], v => `${v > 0 ? '+' : ''}${nf(v, 1)} °C`);
     case 'peak_temp': return pick(C, 'room', 'max_T', null, v => `${nf(v, 1)} °C`);
     case 'lowest_temp': return pick(C, 'room', 'min_T', null, v => `${nf(v, 1)} °C`);
-    case 'wind_speed': return [{ name: X('Maringá, whole year', 'Maringá, ano todo'), value: stat.mean_wind, text: `${nf(stat.mean_wind, 1)} m/s` }];
+    case 'wind_speed': return [{ name: X(`${stat.site.name || `${nf(stat.site.lat, 2)}, ${nf(stat.site.lon, 2)}`}, whole year`, `${stat.site.name || `${nf(stat.site.lat, 2)}; ${nf(stat.site.lon, 2)}`}, ano todo`), value: stat.mean_wind, text: `${nf(stat.mean_wind, 1)} m/s` }];
     case 'heating_kwh_m2': return pick(stat.cooling.filter(r => r.heating_fuel_kWh_year > 0), 'room', 'heating_kWh_per_m2_year', null, v => `${nf(v, 1)} kWh/m²`);
     case 'cooling_kwh_m2': return pick(stat.cooling.filter(r => r.schedule !== 'not cooled'), 'room', 'kWh_per_m2_year', null, v => `${nf(v, 1)} kWh/m²`);
     case 'cross_vent': return pick(stat.cross, 'room', 'cross_ventilation_hours_%', LONG_STAY, v => `${nf(v)}%`);
@@ -569,9 +587,9 @@ function buildGood() {
 }
 
 function buildMat() {
-  const bc = stat.base_case, lab = (en, pt) => LANG === 'pt' ? pt : en;
-  let h = `<h3>${X('Assumed construction (base case)', 'Construção suposta (caso-base)')}</h3>${etag('model')}<div class="small"><b>${X('Walls', 'Paredes')}:</b> ${lab(bc.wall, bc.wall_pt)}<br><b>${X('Roof', 'Cobertura')}:</b> ${lab(bc.roof, bc.roof_pt)}${bc.clay_tile_label ? ` – ${lab(bc.clay_tile_label.en, bc.clay_tile_label.pt)})` : ''}<br><b>${X('Windows', 'Janelas')}:</b> ${X('common 2012 catalogue sizes (bedrooms 1.20×1.20 m, living / dining 2.00×1.20 m, kitchen 1.50×1.20 m, bathrooms 0.60×0.60 m)', 'medidas comuns de catálogo de 2012 (dormitórios 1,20×1,20 m, sala / jantar 2,00×1,20 m, cozinha 1,50×1,20 m, banheiros 0,60×0,60 m)')}</div>`;
-  h += `<div class="warn">${X('These materials and sizes are TYPICAL for a Brazilian house, not confirmed for this house.', 'Esses materiais e medidas são TÍPICOS de uma casa brasileira, não confirmados para esta casa.')}</div>`;
+  const bc = stat.base_case, lab = (en, pt) => LANG === 'pt' ? pt : en, winNote = PROJ.notes?.windows;   // project.json notes.windows {en, pt}
+  let h = `<h3>${X('Assumed construction (base case)', 'Construção suposta (caso-base)')}</h3>${etag('model')}<div class="small"><b>${X('Walls', 'Paredes')}:</b> ${lab(bc.wall, bc.wall_pt)}<br><b>${X('Roof', 'Cobertura')}:</b> ${lab(bc.roof, bc.roof_pt)}${bc.clay_tile_label ? ` – ${lab(bc.clay_tile_label.en, bc.clay_tile_label.pt)}` : ''}<br><b>${X('Windows', 'Janelas')}:</b> ${winNote ? lab(winNote.en, winNote.pt ?? winNote.en) : X('sizes and positions as drawn in the model.', 'tamanhos e posições como desenhados no modelo.')}</div>`;
+  h += `<div class="warn">${X('These materials are TYPICAL assumptions (catalogue constructions chosen for the project), not confirmed for this building.', 'Esses materiais são suposições TÍPICAS (construções de catálogo escolhidas para o projeto), não confirmadas para esta edificação.')}</div>`;
   h += `<table><tr><th>${X('Part', 'Parte')}</th><th>cm</th><th>U</th><th>${X('Heat store kJ/m²K', 'Armazena calor kJ/m²K')}</th><th>φ (h)</th><th>FSo (%)</th><th>${X('Weight', 'Peso')}</th></tr>`;
   for (const r of stat.constructions) { const l = lab(r.label, r.label_pt);
     h += `<tr><td title="${esc(l)}">${l.length > 44 ? esc(l.slice(0, 42)) + '…' : esc(l)}</td><td>${nf(r.thickness_cm, 1)}</td><td>${nf(r.U_W_m2K, 2)}</td><td>${r.heat_capacity_kJ_m2K}</td><td>${nf(r.phi_h, 1)}</td><td>${nf(r['FSo_%'], 1)}</td><td>${r.weight ? (r.weight === 'heavy' ? X('heavy', 'pesada') : X('light', 'leve')) : '–'}</td></tr>`; }
@@ -654,6 +672,29 @@ function suggestionsHtml() {
     h += `<tr><td><b>${LANG === 'pt' ? r.package_pt : r.package}</b><div class="small mut">${LANG === 'pt' ? r.what_pt : r.what_en}</div></td><td>${nf(r['avg_comfort_%'], 1)}%</td><td>${nf(r.avg_peak_T, 1)}°C</td><td>${CUR} ${nf(r.cooling_cost_year)}</td>${HEAT ? `<td>${CUR} ${nf(r.heating_cost_year)}</td>` : ''}<td><span class="chip" style="background:${col}">${d > 0 ? '+' : ''}${CUR} ${nf(d)}</span></td></tr>`;
   }
   h += `</table><div class="small mut">${X('Negative = saving per year. Upgrade prices are not included: divide a quotation by the yearly saving to get the payback time.', 'Negativo = economia por ano. Os preços das melhorias não estão incluídos: divida um orçamento pela economia anual para obter o retorno.')}</div>`;
+  // packages aimed at named windows / walls: what they target and the rooms concerned, base vs package in both engines (targeted-retrofits T12)
+  const RT = stat.retrofit_targets || {};
+  if (Object.keys(RT).length) {
+    h += `<h3>${X('Improvements aimed at named windows or walls, room by room', 'Melhorias dirigidas a janelas ou paredes indicadas, ambiente por ambiente')}</h3><div class="small">${X('These packages act only where they are aimed; everything else stays as in the base case, so the effect shows in the room concerned and barely in the house average.', 'Estes pacotes agem só onde foram dirigidos; todo o resto fica como no caso base, por isso o efeito aparece no ambiente em causa e quase nada na média da casa.')}</div>`;
+    const cols = [['too_hot_hours', X('Hours too hot', 'Horas quente demais'), v => nf(v) + ' h'], ['comfort80_%', X('Comfort', 'Conforto'), v => nf(v, 1) + '%'], ['max_T', X('Hottest', 'Máxima'), v => nf(v, 1) + '°C'],
+      ['cooling_kWh', X('Cooling kWh/yr', 'Resfriamento kWh/ano'), v => nf(v, 1)], ['window_solar_kWh', X('Sun through windows kWh/yr', 'Sol pelas janelas kWh/ano'), v => nf(v)]];
+    for (const [pk, t] of Object.entries(RT)) {
+      const r = R.find(x => x.package === pk) || {};
+      const what = [t.windows.length ? X('windows ', 'janelas ') + t.windows.join(', ') : '', Object.keys(t.walls).length ? X('outside walls of ', 'paredes externas de ') + Object.keys(t.walls).map(rn).join(', ') : '',
+        t.U_wall ? X('wall U ', 'U da parede ') + `${nf(t.U_wall, 2)} → ${nf(t.U_wall_insulated, 2)} W/m²K` : ''].filter(Boolean).join('; ');
+      h += `<div style="margin-top:8px"><b>${LANG === 'pt' ? (r.package_pt || pk) : pk}</b><div class="small mut">${X('Aimed at', 'Dirigido a')}: ${what}</div></div>`;
+      for (const [eng, lab] of [['fast', X('Fast engine', 'Motor rápido')], ['energyplus', 'EnergyPlus']]) {
+        const rows = t[eng] || [];
+        if (!rows.length) continue;
+        h += `${etag(eng)}<table>${th(lab + ': ' + X('room', 'ambiente'), '', ...cols.map(c => c[1]))}`;
+        for (const rm of t.rooms) for (const [p2, tag] of [['Base', X('base case', 'caso base')], [pk, X('with the package', 'com o pacote')]]) {
+          const q = rows.find(x => x.room === rm && x.package === p2);
+          if (q) h += `<tr><td>${rn(rm)}</td><td>${tag}</td>${cols.map(c => `<td>${q[c[0]] == null ? '–' : c[2](q[c[0]])}</td>`).join('')}</tr>`;
+        }
+        h += '</table>';
+      }
+    }
+  }
   const CA = stat.cooling_assumptions, src = [
     [X('Comfort', 'Conforto'), X('Share of the 8,760 hours in which the operative temperature (mean of air and surface temperature) is inside the 80% band of the ASHRAE 55 adaptive model; average of the rooms. The air conditioner runs on its schedule here, so the percentage is higher than the PHFT of the NBR 15575 section (no air conditioning).', 'Parcela das 8.760 horas em que a temperatura operativa (média entre ar e superfícies) está na faixa de 80% do modelo adaptativo da ASHRAE 55; média dos ambientes. O ar-condicionado funciona no seu horário aqui, por isso o percentual é maior que o PHFT da seção da NBR 15575 (sem ar-condicionado).'), X('Fast engine; cross-checked with EnergyPlus (below)', 'Motor rápido; conferido com o EnergyPlus (abaixo)'), X('Medium: good for ranking upgrades, the absolute percentage is approximate.', 'Média: boa para ordenar melhorias, o percentual absoluto é aproximado.')],
     [X('Hottest', 'Máxima'), X('Highest operative temperature of the year in each room, averaged over the rooms; one hour of a typical weather year, so real heat waves are hotter.', 'Maior temperatura operativa do ano em cada ambiente, em média dos ambientes; uma hora de um ano climático típico, ondas de calor reais são mais quentes.'), X('Fast engine', 'Motor rápido'), X('Medium-low: a single extreme hour is sensitive to the weather file.', 'Média-baixa: uma única hora extrema é sensível ao arquivo climático.')],
@@ -867,15 +908,22 @@ function cfdDetails() {
   const th = (...c) => '<tr>' + c.map(x => `<th>${x}</th>`).join('') + '</tr>';
   const S = C.setup, V = C.study, P = C.spread, vb = V.validation_box || {}, mh = V.mesh, u = V.uncertainty_cp, nfd = (v, d = 2) => nf(v, d);
   const row = (a, b) => `<tr><td>${a}</td><td style="text-align:left">${b}</td></tr>`;
+  // surroundings: project.json notes.cfd_surroundings {en, pt} if written, else the site objects the export found in the model (none = isolated house)
+  const SN = PROJ.notes?.cfd_surroundings, SL = PROJ.surroundings, coarse = X('meshed more coarsely (0.6 m) than the house', 'malhados de forma mais grossa (0,6 m) que a casa');
+  const isolated = !SN && Array.isArray(SL) && !SL.length;
+  const surrText = SN ? X(SN.en, SN.pt ?? SN.en)
+    : SL?.length ? X(`site objects of the model as closed boxes with the heights drawn in it (${esc(SL.join(', '))}); ${coarse}`, `objetos do terreno no modelo como caixas fechadas, com as alturas nele desenhadas (${esc(SL.join(', '))}); ${coarse}`)
+    : isolated ? X('none: the model has no lot walls or neighbouring buildings, so the house stands alone on flat ground', 'nenhum: o modelo não tem muros nem edificações vizinhas, então a casa fica sozinha em terreno plano')
+    : X(`the site objects of the model (lot walls, neighbouring buildings), if any, as closed boxes; ${coarse}`, `os objetos do terreno no modelo (muros, edificações vizinhas), se houver, como caixas fechadas; ${coarse}`);
   const img = n => `<img loading="lazy" src="assets/cfd/${n}_${LANG}.png" style="width:100%;border-radius:6px;background:#fff;margin:6px 0">`;
   let h = `<h3>${X('Wind CFD (OpenFOAM): how it was calculated', 'CFD do vento (OpenFOAM): como foi calculado')}</h3>${etag('openfoam')}<div class="small">${X(
     'The wind pressure on every window, door and eave opening comes from a steady RANS simulation of the house in a wind-engineering domain, repeated for each wind direction. The pressure coefficients feed the EnergyPlus airflow network (cross ventilation, NBR 15575 PHFT).',
     'A pressão do vento em cada janela, porta e abertura de beiral vem de uma simulação RANS permanente da casa num domínio de engenharia de vento, repetida para cada direção. Os coeficientes de pressão alimentam a rede de fluxo de ar do EnergyPlus (ventilação cruzada, PHFT da NBR 15575).')}</div>`;
   h += `<table>${row(X('Wind directions', 'Direções do vento'), `${S.directions} (${X('every', 'a cada')} ${nfd(S.step_deg, 0)}°)`)}`
-    + row(X('House geometry', 'Geometria da casa'), X('closed envelope rebuilt from the IFC: both roofs with valley and ridge (' + nfd(S.domain.H_m, 1) + ' m), eaves, carport and porch roofs as thin plates; windows and doors closed', 'invólucro fechado reconstruído do IFC: os dois telhados com vale e cumeeira (' + nfd(S.domain.H_m, 1) + ' m), beirais, telhados do carport e das varandas como placas finas; janelas e portas fechadas'))
+    + row(X('House geometry', 'Geometria da casa'), X('closed envelope rebuilt from the IFC: roofs as modelled (height ' + nfd(S.domain.H_m, 1) + ' m), eaves and open-sided roofs (carports, porches) as thin plates; windows and doors closed', 'invólucro fechado reconstruído do IFC: coberturas como modeladas (altura de ' + nfd(S.domain.H_m, 1) + ' m), beirais e coberturas abertas (garagens, varandas) como placas finas; janelas e portas fechadas'))
     + row(X('Domain', 'Domínio'), `${S.domain.upstream_H}H ${X('upstream', 'a montante')}, ${S.domain.downstream_H}H ${X('downstream', 'a jusante')}, ${S.domain.sides_H}H ${X('sideways', 'nas laterais')}, ${S.domain.top_H}H ${X('above', 'acima')} (H = ${nfd(S.domain.H_m, 1)} m)`)
     + row(X('Mesh', 'Malha'), `${S.mesh.mesher}; ${X('background cell', 'célula de fundo')} ${S.mesh.background_cell_m} m, ${S.mesh.surface_refinement_levels}; ${nf(S.mesh.cells_min / 1000)}–${nf(S.mesh.cells_max / 1000)} ${X('thousand cells per direction', 'mil células por direção')}`)
-    + row(X('Surroundings', 'Entorno'), X('lot walls (3.2 m east side up to the carport and 2.6 m after, 1.8 m west and back, 3.2 m at the neighbour’s edicula), neighbouring houses, houses across the street and the edicula as closed boxes; heights estimated from photographs and the owner’s description (single-storey, 4.4 m ridge, 1.5 m from the wall); meshed more coarsely (0.6 m) than the house', 'muros do lote (3,2 m do lado leste até o carport e 2,6 m depois, 1,8 m a oeste e nos fundos, 3,2 m na edícula do vizinho), casas vizinhas, casas do outro lado da rua e a edícula como caixas fechadas; alturas estimadas por fotografias e pela descrição do proprietário (térreas, cumeeira de 4,4 m, a 1,5 m do muro); malhadas de forma mais grossa (0,6 m) que a casa'))
+    + row(X('Surroundings', 'Entorno'), surrText)
     + row(X('Approach wind', 'Vento de aproximação'), `${X('log-law atmospheric boundary layer', 'camada limite atmosférica logarítmica')}, ${S.inlet.Uref_m_s} m/s ${X('at', 'a')} ${S.inlet.Zref_m} m, z0 = ${S.inlet.z0_m} m (${X('suburban', 'suburbano')})`)
     + row(X('Turbulence model', 'Modelo de turbulência'), `${S.turbulence} (${X('standard k-epsilon', 'k-épsilon padrão')})`)
     + row(X('Solver', 'Solucionador'), `${S.solver}; ${S.schemes}`)
@@ -893,7 +941,8 @@ function cfdDetails() {
     + row(X('Cp uncertainty per opening', 'Incerteza do Cp por abertura'), `${X('median', 'mediana')} ±${nfd(u.median)}, 95% ±${nfd(u.p95)}`)
     + (P ? row(X('Effect on PHFT of moving all Cp by the uncertainty', 'Efeito no PHFT de mover todos os Cp pela incerteza'), `${X('dwelling', 'moradia')} ${nf(P.minus.PHFT_real, 1)}% … ${nf(P.plus.PHFT_real, 1)}%, ${X('reference', 'referência')} ${nf(P.minus.PHFT_ref, 1)}% … ${nf(P.plus.PHFT_ref, 1)}%`) : '')
     + (C.check ? row(X('Difference to the generic Cp / to the first (flat-roof) version', 'Diferença para o Cp genérico / para a primeira versão (telhado plano)'), `rms ${nfd(C.check.vs_generic_rmse)} / ${nfd(C.check.vs_simple_rmse)}`) : '') + `</table>`;
-  h += `<div class="small mut" style="margin-top:6px">${X('Limits: lot walls and neighbours are included but their heights are estimates from photographs, no trees; steady RANS gives mean pressures only (no gusts); the mesh error is not shown to shrink, so ±0.1 in Cp is the honest resolution.', 'Limites: muros do lote e vizinhos estão incluídos, mas com alturas estimadas por fotografias, sem árvores; o RANS permanente dá só pressões médias (sem rajadas); não se viu o erro de malha diminuir, então ±0,1 no Cp é a resolução honesta.')}</div>`;
+  h += `<div class="small mut" style="margin-top:6px">${isolated ? X('Limits: no lot walls, neighbours or trees, so their shelter is not counted (the pressures of an isolated house)', 'Limites: sem muros, vizinhos nem árvores, então o abrigo que dariam não é contado (pressões de uma casa isolada)')
+    : X('Limits: the surroundings are only as accurate as the model (their heights may be estimates), no trees', 'Limites: o entorno é tão preciso quanto o modelo (as alturas podem ser estimativas), sem árvores')}${X('; steady RANS gives mean pressures only (no gusts); the mesh error is not shown to shrink, so ±0.1 in Cp is the honest resolution.', '; o RANS permanente dá só pressões médias (sem rajadas); não se viu o erro de malha diminuir, então ±0,1 no Cp é a resolução honesta.')}</div>`;
   h += img('cfd_geometry') + img('cfd_verification') + img('cfd_cp_compare');
   return h;
 }
@@ -951,7 +1000,9 @@ $('playDay').onclick = () => play('day'); $('playYear').onclick = () => play('ye
 // camera positions are relative to the centre of the building (offset x, y(up), z(north)) and scale with its size
 const VIEWS = { front: [[0, 4, 34.5], [0, 0.5, 4.5]], aerial: [[25.5, 24, 32.5], [-1, -1, 0.5]], top: [[0, 46, 0.3], [0, -1, 0]],
                 east: [[-38.5, 9, 0], [0, 0.5, 0]], west: [[37.5, 9, 0], [0, 0.5, 0]], back: [[0, 12, -35.5], [0, 0, 0]] };
-function goView(name) { const [o, tg] = VIEWS[name], k = SK, asp = innerWidth / innerHeight, f = asp >= 1 ? 1 : Math.min(1.9, 0.62 / asp + 0.25);      // portrait screens: stand farther back so the whole house fits the width
+// with a front (FRONT_AZ) the views turn with it: "Street" looks at the front, "Left side" / "Right side" / "Back" as seen from the street
+const yaw = -(FRONT_AZ ?? 0) * Math.PI / 180, turn = ([x, y, z]) => [x * Math.cos(yaw) + z * Math.sin(yaw), y, -x * Math.sin(yaw) + z * Math.cos(yaw)];
+function goView(name) { const [o, tg] = VIEWS[name].map(turn), k = SK, asp = innerWidth / innerHeight, f = asp >= 1 ? 1 : Math.min(1.9, 0.62 / asp + 0.25);      // portrait screens: stand farther back so the whole house fits the width
   camera.position.set(CENTER.x + o[0] * k * f, Math.max(o[1] * k * f, 3), CENTER.z + o[2] * k * f);
   controls.target.set(CENTER.x + tg[0] * k, CENTER.y + tg[1] * k, CENTER.z + tg[2] * k); controls.update(); }
 function fly(p1, t1) {      // smooth camera flight (~0.7 s, eased); a new flight replaces the previous one
@@ -1037,9 +1088,13 @@ function applyStatic() {
   if (!PROJ.has_street) {
     setB('[data-v="front"]', 'North side', 'Lado norte'); setB('[data-v="east"]', 'East side', 'Lado leste');
     setB('[data-v="west"]', 'West side', 'Lado oeste'); setB('[data-v="back"]', 'South side', 'Lado sul');
-    setB('#hint', 'Drag to rotate, wheel to zoom, right-drag to move. North is toward the camera in the “North side” view.', 'Arraste para girar, role para ampliar, arraste com o botão direito para mover. O norte fica voltado para a câmera na vista “Lado norte”.');
   }
-  if (matchMedia('(pointer: coarse)').matches) $('hint').innerHTML = X('One finger rotates, two fingers pinch to zoom and move. North is the street side.', 'Um dedo gira; dois dedos ampliam (pinça) e movem. O norte é o lado da rua.');
+  const di = Math.round(((FRONT_AZ ?? 0) % 360 + 360) % 360 / 45) % 8;           // the front's nearest of 8 compass directions
+  const side = X(['north', 'north-east', 'east', 'south-east', 'south', 'south-west', 'west', 'north-west'][di], ['norte', 'nordeste', 'leste', 'sudeste', 'sul', 'sudoeste', 'oeste', 'noroeste'][di]);
+  const orient = FRONT_AZ !== null ? X(`The street (front) is on the ${side} side.`, `A rua (frente) fica no lado ${side}.`)
+    : X('North is toward the camera in the “North side” view.', 'O norte fica voltado para a câmera na vista “Lado norte”.');
+  $('hint').innerHTML = (matchMedia('(pointer: coarse)').matches ? X('One finger rotates, two fingers pinch to zoom and move.', 'Um dedo gira; dois dedos ampliam (pinça) e movem.')
+    : X('Drag to rotate, wheel to zoom, right-drag to move.', 'Arraste para girar, role para ampliar, arraste com o botão direito para mover.')) + ' ' + orient;
   $('langPT').classList.toggle('on', LANG === 'pt'); $('langEN').classList.toggle('on', LANG === 'en');
   compassText().forEach(([tx], i) => setSprite(compassSprites[i], tx));
   zoneNames.forEach(zn => setSprite(zoneMeshes[zn].sprite, rn(zn)));
